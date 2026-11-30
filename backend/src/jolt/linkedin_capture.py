@@ -671,8 +671,9 @@ def capture_page_cards(
                     card_index=index,
                     promoted=promoted,
                     posted_age_text=posted_age_text,
-                    easy_apply_available=_observe_easy_apply(page) if verified else None,
-                    application_url=_visible_external_apply_url(page) if verified else "",
+                    # The detail panel may still belong to a different listing.
+                    easy_apply_available=None,
+                    application_url="",
                 )
             )
             continue
