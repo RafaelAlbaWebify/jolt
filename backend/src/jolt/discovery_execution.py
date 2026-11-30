@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -197,6 +198,33 @@ def _capture_run_id(output_zip: Path) -> str | None:
     return capture_run_id
 
 
+def _cleanup_indeed_process(process: subprocess.Popen[str], reader: threading.Thread) -> None:
+    """Reap the directly supervised process without masking its primary error."""
+    logger = logging.getLogger(__name__)
+    try:
+        if process.poll() is None:
+            process.kill()
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Indeed supervisor process termination failed: %s", type(exc).__name__)
+    try:
+        process.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("Indeed supervisor process cleanup failed: %s", type(exc).__name__)
+
+    if reader.ident is not None:
+        reader.join(timeout=2)
+    if reader.is_alive():
+        # A descendant may still own the pipe. Closing a stream while its reader
+        # holds the IO lock can block indefinitely. Do not kill unrelated Chrome.
+        logger.warning("Indeed output reader did not stop after bounded cleanup.")
+        return
+    if process.stdout is not None:
+        try:
+            process.stdout.close()
+        except (OSError, ValueError) as exc:
+            logger.warning("Indeed supervisor stream cleanup failed: %s", type(exc).__name__)
+
+
 def run_indeed_saved_search(
     search: DiscoverySavedSearch,
     execution_id: str,
@@ -248,75 +276,86 @@ def run_indeed_saved_search(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
+        encoding="utf-8",
+        errors="replace",
+        env={**os.environ, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
         bufsize=1,
     )
     output_lines: list[str] = []
-    output_queue: Queue[str | None] = Queue()
+    output_queue: Queue[str | Exception | None] = Queue()
 
     def read_output() -> None:
-        assert process.stdout is not None
         try:
+            assert process.stdout is not None
             for line in process.stdout:
                 output_queue.put(line.rstrip())
+        except Exception as exc:
+            output_queue.put(exc)
         finally:
             output_queue.put(None)
 
     reader = threading.Thread(target=read_output, daemon=True)
-    reader.start()
+    try:
+        reader.start()
 
-    deadline = time.monotonic() + 3600
-    stream_finished = False
-    while True:
-        if time.monotonic() >= deadline:
-            process.kill()
-            raise RuntimeError("Indeed supervised capture timed out after 3600 seconds.")
+        deadline = time.monotonic() + 3600
+        stream_finished = False
+        while True:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Indeed supervised capture timed out after 3600 seconds.")
 
-        try:
-            text_line = output_queue.get(timeout=0.25)
-            if text_line is None:
-                stream_finished = True
-            elif text_line:
-                output_lines.append(text_line)
-                if len(output_lines) > 200:
-                    output_lines = output_lines[-200:]
-                normalized = text_line.casefold()
-                if phase_callback is not None:
-                    progress = re.search(
-                        r"^progress: page (\d+)/(\d+) · captured (\d+)/(\d+)$",
-                        normalized,
-                    )
-                    if progress is not None:
-                        phase_callback(
-                            "capturing",
-                            int(progress.group(1)),
-                            int(progress.group(3)),
+            try:
+                text_line = output_queue.get(timeout=0.25)
+            except Empty:
+                pass
+            else:
+                if isinstance(text_line, Exception):
+                    raise RuntimeError(
+                        f"Indeed output reader failed: {type(text_line).__name__}."
+                    ) from text_line
+                if text_line is None:
+                    stream_finished = True
+                elif text_line:
+                    output_lines.append(text_line)
+                    if len(output_lines) > 200:
+                        output_lines = output_lines[-200:]
+                    normalized = text_line.casefold()
+                    if phase_callback is not None:
+                        progress = re.search(
+                            r"^progress: page (\d+)/(\d+) · captured (\d+)/(\d+)$",
+                            normalized,
                         )
-                    elif (
-                        "chrome is ready" in normalized
-                        or "waiting for visible indeed job results" in normalized
-                    ):
-                        phase_callback("waiting_results", None, None)
-                    elif (
-                        normalized.startswith("page ")
-                        or "opening indeed results page" in normalized
-                        or "jolt is attached to google chrome" in normalized
-                    ):
-                        phase_callback("capturing", None, None)
-        except Empty:
-            pass
+                        if progress is not None:
+                            phase_callback(
+                                "capturing",
+                                int(progress.group(1)),
+                                int(progress.group(3)),
+                            )
+                        elif (
+                            "chrome is ready" in normalized
+                            or "waiting for visible indeed job results" in normalized
+                        ):
+                            phase_callback("waiting_results", None, None)
+                        elif (
+                            normalized.startswith("page ")
+                            or "opening indeed results page" in normalized
+                            or "jolt is attached to google chrome" in normalized
+                        ):
+                            phase_callback("capturing", None, None)
 
-        returncode = process.poll()
-        if returncode is not None and stream_finished:
-            break
+            returncode = process.poll()
+            if returncode is not None and stream_finished:
+                break
 
-    reader.join(timeout=2)
-    if returncode != 0:
-        diagnostic = "\n".join(output_lines[-80:])
-        raise RuntimeError(
-            f"Indeed supervised capture failed with exit code {returncode}."
-            + (f" {diagnostic}" if diagnostic else "")
-        )
-    return _capture_run_id(output_zip)
+        if returncode != 0:
+            diagnostic = "\n".join(output_lines[-80:])
+            raise RuntimeError(
+                f"Indeed supervised capture failed with exit code {returncode}."
+                + (f" {diagnostic}" if diagnostic else "")
+            )
+        return _capture_run_id(output_zip)
+    finally:
+        _cleanup_indeed_process(process, reader)
 
 
 def run_infojobs_saved_search(

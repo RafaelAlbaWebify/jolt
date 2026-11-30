@@ -87,8 +87,21 @@ Write-Host "Use that Chrome window normally. If Indeed asks for verification, co
 Write-Host "JOLT will begin automatically as soon as visible Indeed job results are detected."
 Write-Host ""
 
+# SF-CR-01 encoding contract: restore the caller's environment on exit.
+# SF-CR-01 UTF8 SAVE BEGIN
+$PreviousConsoleOutputEncoding = [Console]::OutputEncoding
+$PreviousOutputEncoding = $OutputEncoding
+$PreviousPythonUTF8 = $env:PYTHONUTF8
+$PreviousPythonIOEncoding = $env:PYTHONIOENCODING
+# SF-CR-01 UTF8 SAVE END
 Push-Location $BackendRoot
 try {
+    # SF-CR-01 UTF8 SET BEGIN
+    [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    $OutputEncoding = [Console]::OutputEncoding
+    $env:PYTHONUTF8 = "1"
+    $env:PYTHONIOENCODING = "utf-8"
+    # SF-CR-01 UTF8 SET END
     if (-not $SkipSync) {
         Write-Host "Preparing Indeed capture runtime..."
         uv sync --all-groups
@@ -117,5 +130,15 @@ try {
     Write-Host "Capture complete: $OutputZip"
 }
 finally {
-    Pop-Location
+    try {
+        # SF-CR-01 UTF8 RESTORE BEGIN
+        $env:PYTHONIOENCODING = $PreviousPythonIOEncoding
+        $env:PYTHONUTF8 = $PreviousPythonUTF8
+        $OutputEncoding = $PreviousOutputEncoding
+        [Console]::OutputEncoding = $PreviousConsoleOutputEncoding
+        # SF-CR-01 UTF8 RESTORE END
+    }
+    finally {
+        Pop-Location
+    }
 }
